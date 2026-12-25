@@ -20,6 +20,7 @@ const path = require("path");
 const { execFile, execFileSync, spawn } = require("child_process");
 const WebSocket = require("ws");
 const DiscordRPC = require("discord-rpc");
+const linux = require("./linux");       // tout ce qui remplace tasklist et PowerShell hors de Windows
 const jeux = require("./stellaris");   // ce que la sauvegarde sait dire, quand on sait la lire
 
 const RACINE = __dirname;
@@ -40,18 +41,24 @@ const defauts = {
   // 🔘 ou vivent PUBLIQUEMENT les images de portrait, pour la pastille Discord. Vide = pas de
   //    pastille : celles du disque ne servent qu'a la fenetre, tes amis ne peuvent pas les voir.
   portraitsUrl: "",
+  // only these appids are ever published; an empty list means every game (the Windows behaviour)
+  seulement: linux.ACTIF ? ["281990"] : [],
 };
+// Linux runs without a window unless asked: --gui opens it, and headless starts publishing at once
+const SANS_FENETRE = linux.ACTIF && !process.argv.includes("--gui");
 let cfg = { ...defauts };
 try { cfg = { ...defauts, ...JSON.parse(fs.readFileSync(CFG, "utf8")) }; } catch (e) {}
 // 🩹 un chemin errone dans config.json rendait muettes DEUX fonctions a la fois (detection du compte
 //    et relance de Steam), sans le moindre message. On ne fait plus confiance au reglage sans verifier.
-if (!fs.existsSync(cfg.steamExe)) {
+if (!linux.ACTIF && !fs.existsSync(cfg.steamExe)) {
   const pistes = [defauts.steamExe, "C:\\Program Files\\Steam\\steam.exe",
     path.join(process.env["ProgramFiles(x86)"] || "", "Steam", "steam.exe"),
     path.join(process.env.ProgramFiles || "", "Steam", "steam.exe")];
   const bon = pistes.find(p => p && fs.existsSync(p));
   if (bon) cfg.steamExe = bon;
 }
+// the folder that holds steamapps/ and config/
+const dossierSteam = () => linux.ACTIF ? linux.racineSteam() || "" : path.dirname(cfg.steamExe);
 const sauverCfg = () => { try { fs.writeFileSync(CFG, JSON.stringify(cfg, null, 2)); } catch (e) {} };
 
 // ── etat partage, lu tel quel par l'interface ────────────────────────────────
@@ -79,7 +86,8 @@ const etat = {
    affiche une seule fois ceux qu'elle n'a pas encore montres. */
 let nProbleme = 0;
 const dire = (t, niv) => {
-  const l = { t: new Date().toLocaleTimeString("fr-FR"), m: t, n: niv || "info" };
+  if (linux.ACTIF) t = linux.traduire(t);
+  const l = { t: new Date().toLocaleTimeString(linux.ACTIF ? undefined : "fr-FR"), m: t, n: niv || "info" };
   etat.journal.unshift(l); etat.journal.length = Math.min(etat.journal.length, 60);
   if (niv === "ko") etat.probleme = { n: ++nProbleme, m: t };
   console.log("  " + l.t + "  " + t);
@@ -254,6 +262,7 @@ async function _brancher(id, repli) {
      client s'en va : en enchainant les relances, la connexion passe de quasi instantanee a plusieurs
      secondes. Sans chiffre on croit que c'est nous qui ramons. */
   const t0 = Date.now();
+  if (linux.ACTIF) await linux.preparerDiscord();
   const c = new DiscordRPC.Client({ transport: "ipc" });
   // 👤 `rpc.user` arrive avec la poignee de main : identifiant, pseudo ET empreinte d'avatar. Rien
   //    a demander de plus, l'aperçu peut donc montrer TON visage et pas un carre gris.
@@ -384,9 +393,15 @@ const survol = jeu => {
   return bouts.length ? bouts.join("  ·  ").slice(0, 128) : jeu;
 };
 
+let ignore = null;           // the last game we said we were leaving out
 let dernierEnvoye = null, dernierFort = null, quandEnvoye = 0;
 const RECUL_BULLE = 30000;   // ce qui ne fait que suivre n'ecrit qu'une fois par demi-minute
 async function pousser(jeu, ligne) {
+  if (cfg.seulement && cfg.seulement.length && !cfg.seulement.map(String).includes(String(etat.appid))) {
+    if (ignore !== etat.appid) { ignore = etat.appid; dire("not published: " + jeu + " (" + etat.appid + ") is not in \"seulement\""); }
+    return effacer();
+  }
+  ignore = null;
   if (!pret || !rpc) return;   // le raccord d'application se fait en amont, des la lecture
   const signature = jeu + "\u0000" + (ligne || "");
   // 🖼️ la jaquette du CDN Steam plutot que le logo generique : c'est la MEME url que celle du
@@ -433,13 +448,14 @@ async function pousser(jeu, ligne) {
   if (petite) { act.smallImageKey = petite; act.smallImageText = (p && p.espece) || jeu; }
   try { await rpc.setActivity(act);
     dernierEnvoye = tout; dernierFort = fort; quandEnvoye = Date.now();
-    etat.derniereEcriture = new Date().toLocaleTimeString("fr-FR");
+    etat.derniereEcriture = new Date().toLocaleTimeString(linux.ACTIF ? undefined : "fr-FR");
     // 🤫 un envoi qui ne fait que rattraper la date ne se raconte pas : le journal doit rester
     //    lisible, et ce qu'on y cherche ce sont les evenements, pas le tic-tac du jeu.
     if (!suiviste) dire("envoye a Discord : " + jeu + (ligne ? " — " + ligne : ""), "ok"); }
   catch (e) { dire("echec setActivity : " + e.message, "ko"); }
 }
 async function effacer() {
+  debut = null; etat.debut = null;   // before the early returns: the next session must not inherit this timer
   if (!pret || !rpc) return;
   if (dernierEnvoye === null) return;
   try { await rpc.clearActivity(); } catch (e) {}
@@ -458,7 +474,7 @@ async function effacer() {
    puis sert a construire un CHEMIN DE FICHIER (`appmanifest_<appid>.acf`) et des URL. Une valeur
    inattendue s'y promenerait donc dans les deux. On la valide a la source plutot que partout apres. */
 const appidValide = a => (/^\d{1,10}$/.test(String(a || "")) ? String(a) : null);
-const steamTourne = () => new Promise(res => execFile("tasklist", ["/FI", "IMAGENAME eq steam.exe", "/NH"],
+const steamTourne = () => linux.ACTIF ? Promise.resolve(linux.steamTourne()) : new Promise(res => execFile("tasklist", ["/FI", "IMAGENAME eq steam.exe", "/NH"],
   { timeout: 5000 }, (e, out) => res(e ? true : /steam\.exe/i.test(String(out)))));
 let enLecture = false, echecsLecture = 0;
 async function unTour(pousse) {
@@ -482,6 +498,7 @@ async function _tour(pousse) {
     if (++echecsLecture < 2) { etat.cible = null; return; }
     etat.steam = (await steamTourne()) ? "sansDebug" : "eteint";
     etat.cible = null; etat.cibles = []; etat.ligne = null;
+    if (linux.ACTIF) { etat.jeu = etat.appid = null; etat.candidats = []; return suite(pousse); }
     await parApiWeb(pousse);
     return;
   }
@@ -501,6 +518,23 @@ async function _tour(pousse) {
   etat.appid = appidValide(d.appid) === "0" ? null : appidValide(d.appid);
   etat.ligne = d.rp || null;
   etat.candidats = d.rp ? [d.rp] : [];
+  await suite(pousse);
+}
+/* 🐧 WITHOUT THE STEAM CLIENT'S HELP. When it says nothing (Invisible, or no debug port), the process
+   list still names the game, and the save still names the empire. The save must be NEWER than the
+   game's launch: before the first (auto)save we cannot know which campaign was loaded, and saying
+   nothing beats announcing yesterday's empire. */
+function completerLocalement(jeu) {
+  if (!jeu || etat.appid !== jeu.appid || etat.ligne) return;
+  const p = etat.partie;
+  if (!p || p.erreur) return;
+  if (!jeu.debut || p.quand < jeu.debut) { etat.partie = null; _drapeau = null; return; }
+  const nom = p.nom && !/^[A-Z0-9_%]*_[A-Z0-9_%]*$/.test(p.nom) ? p.nom : null;   // a raw localisation key is not a name
+  etat.ligne = [nom, p.date && p.date.split(".")[0]].filter(Boolean).join(" · ") || null;
+}
+async function suite(pousse) {
+  const local = linux.ACTIF ? linux.jeuLance() : null;
+  if (local && !etat.jeu) { etat.appid = local.appid; etat.jeu = nomJeu(local.appid); etat.cible = "/proc"; }
   if (etat.appid && !_table) await tableDiscord().catch(() => {});   // savoir quoi proposer, meme a l'arret
   etat.auto = trouve();
   await accorderDiscord();
@@ -508,6 +542,7 @@ async function _tour(pousse) {
   etat.jaquette = await jaquette(etat.appid);
   etat.details = etat.jeu ? detailJeu(etat.jeu, await statsSteam(etat.appid)) : "";
   try { lirePartie(); } catch (e) { etat.partie = null; }   // un jeu illisible ne casse pas la lecture
+  completerLocalement(local);
   if (!etat.jeu) { if (pousse) await effacer(); return; }
   if (pousse) await pousser(etat.jeu, etat.ligne);
 }
@@ -552,6 +587,7 @@ function arreter() {
       bouton clique pont a l'arret = garde-fou muet, et Steam se coupait sous une partie ouverte.
       On regarde donc les PROCESSUS reels, pas notre propre etat. */
 function jeuEnCours() {
+  if (linux.ACTIF) { const j = linux.jeuLance(); return Promise.resolve(j && nomJeu(j.appid)); }
   return new Promise(res => {
     execFile("powershell", ["-NoProfile", "-NonInteractive", "-Command",
       "(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like '*steamapps\\common*' } | Select-Object -First 1 -Expand Name)"],
@@ -564,6 +600,7 @@ async function relancerSteam(force) {
     dire("refus : " + (enCours || etat.jeu) + " tourne. Quitte le jeu d'abord (ou force depuis l'interface).", "ko");
     return false;
   }
+  if (linux.ACTIF) return linux.relancerSteam(dire);
   /* ⏳ ON ATTEND QUE STEAM SOIT REELLEMENT MORT. Une premiere version relancait apres un delai fixe
      de 6 s : Steam met souvent plus longtemps a se fermer, et relancer par-dessus une instance qui
      s'eteint encore laisse un client a moitie initialise — assez pour qu'un jeu refuse de demarrer
@@ -603,13 +640,23 @@ function dossierJeu(appid) {
   if (d) _dossiers[appid] = d;
   return d;
 }
-function _dossierJeu(appid) {
-  const bases = [path.join(path.dirname(cfg.steamExe), "steamapps")];
+function bibliotheques() {
+  const bases = [path.join(dossierSteam(), "steamapps")];
   try {
     const v = fs.readFileSync(path.join(bases[0], "libraryfolders.vdf"), "utf8");
     for (const m of v.matchAll(/"path"\s+"([^"]+)"/g)) bases.push(path.join(m[1].replace(/\\\\/g, "\\"), "steamapps"));
   } catch (e) {}
-  for (const b of bases) {
+  return bases;
+}
+function nomJeu(appid) {
+  for (const b of bibliotheques()) {
+    try { const n = (fs.readFileSync(path.join(b, "appmanifest_" + appid + ".acf"), "utf8").match(/"name"\s+"([^"]+)"/) || [])[1]; if (n) return n; }
+    catch (e) {}
+  }
+  return "app " + appid;
+}
+function _dossierJeu(appid) {
+  for (const b of bibliotheques()) {
     try {
       const d = (fs.readFileSync(path.join(b, "appmanifest_" + appid + ".acf"), "utf8").match(/"installdir"\s+"([^"]+)"/) || [])[1];
       if (d) { const p = path.join(b, "common", d); if (fs.existsSync(p)) return p; }
@@ -634,7 +681,8 @@ function lirePartie() {
   if (!etat.appid || !jeux.connait(etat.appid)) { etat.partie = null; _drapeau = null; return; }
   const racine = dossierJeu(etat.appid);
   if (!racine) { etat.partie = null; return; }
-  const r = jeux.lire(etat.appid, racine, DOCS, etat.ligne);
+  const r = jeux.lire(etat.appid, racine, DOCS, etat.ligne,
+    linux.ACTIF ? linux.dossiersSauvegardes(etat.appid, bibliotheques()) : null);
   etat.partie = r ? r.info : null;
   _drapeau = r ? r.png : null;
   /* 🖼️ le nom du fichier de portrait est resolu ICI, une fois : la fenetre le sert en local et la
@@ -650,7 +698,7 @@ function lirePartie() {
 //    liste les comptes deja connectes sur cette machine, avec leur pseudo.
 function comptesLocaux() {
   try {
-    const f = path.join(path.dirname(cfg.steamExe), "config", "loginusers.vdf");
+    const f = path.join(dossierSteam(), "config", "loginusers.vdf");
     const t = fs.readFileSync(f, "utf8");
     return [...t.matchAll(/"(\d{17})"\s*\{([^}]*)\}/g)].map(m => ({
       id: m[1],
@@ -709,6 +757,7 @@ const FIL_URL = path.join(RACINE, ".fenetre-url-" + PORT_GUI);
    taches : on avait range la vue, pas l'application. Le titre du .bat vaut le notre, donc le meme
    filtre attrape les deux — sans nommer de processus, et sans jamais toucher a autre chose. */
 const reduireFenetre = () => new Promise(res => {
+  if (linux.ACTIF) { linux.reduireFenetre(dire); return res(); }
   execFile("powershell", ["-NoProfile", "-NonInteractive", "-Command",
     "Add-Type -Name W -Namespace N -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr h, int c);'; " +
     "Get-Process -EA SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like '*SRPD*' } | " +
@@ -719,6 +768,7 @@ const CMD_FERMER = () => "Get-CimInstance Win32_Process -Filter \"Name='msedge.e
   "Where-Object { $_.CommandLine -like '*" + PROFIL().replace(/'/g, "''") + "*' } | " +
   "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
 const fermerFenetre = () => new Promise(res => {
+  if (linux.ACTIF) { linux.fermerFenetre(PROFIL()); pidFenetre = null; return setTimeout(res, 300); }
   execFile("powershell", ["-NoProfile", "-NonInteractive", "-Command", CMD_FERMER()],
     { timeout: 8000 }, () => { pidFenetre = null; res(); });
 });
@@ -732,6 +782,7 @@ const fermerFenetre = () => new Promise(res => {
    ⚠️ Version SYNCHRONE indispensable : un gestionnaire `exit` ne peut rien attendre d'asynchrone,
    et Windows ne laisse que quelques secondes a la fermeture d'une console. */
 const fermerFenetreSync = () => {
+  if (linux.ACTIF) return linux.fermerFenetre(PROFIL());
   try { execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", CMD_FERMER()],
     { timeout: 6000, stdio: "ignore" }); } catch (e) {}
 };
@@ -780,6 +831,7 @@ function menageProfil(profil, plafondMo) {
 }
 
 async function ouvrirFenetre(url) {
+  if (SANS_FENETRE) return;
   /* 🧟 UNE FENETRE SURVIVANTE FAIT UNE FENETRE GEANTE. Si un Edge tourne encore sur NOTRE profil
      (console fermee brutalement, vue restee ouverte), le lancement suivant s'y RATTACHE au lieu de
      creer un processus — et un Edge rattache ignore `--window-size`, d'ou le retour de la fenetre
@@ -792,7 +844,7 @@ async function ouvrirFenetre(url) {
     path.join(process.env["ProgramFiles(x86)"] || "", "Google", "Chrome", "Application", "chrome.exe"),
     path.join(process.env.ProgramFiles || "", "Google", "Chrome", "Application", "chrome.exe"),
   ];
-  const exe = pistes.find(p => p && fs.existsSync(p));
+  const exe = linux.ACTIF ? linux.navigateur() : pistes.find(p => p && fs.existsSync(p));
   /* 📏 `--user-data-dir` N'EST PAS UN DETAIL : sans lui, Edge rattache la fenetre a la session deja
      ouverte et IGNORE `--window-size` — d'ou une fenetre de 1500 px pour un contenu de 640, avec
      des marges enormes des deux cotes. Un profil a nous garantit une fenetre neuve, a notre taille. */
@@ -839,7 +891,8 @@ async function ouvrirFenetre(url) {
         "--disable-features=EdgeSignInPromo,msImplicitSignIn,ImplicitSignInOnFirstRun,msEdgeWelcomePage,msEdgeShoppingHub,EdgeDiscoverHub"],
         { detached: true, stdio: "ignore" });
       pidFenetre = p.pid; p.unref();
-    } else spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore" }).unref();
+    } else if (linux.ACTIF) linux.ouvrirUrl(url);
+    else spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore" }).unref();
   } catch (e) { console.log("  ouverture manuelle : " + url); }
 }
 const serveur = http.createServer(async (req, rep) => {
@@ -962,7 +1015,8 @@ serveur.on("error", e => {
     let url = null;
     try { url = fs.readFileSync(FIL_URL, "utf8").trim(); } catch (err) {}
     if (url) {
-      console.log("\n  SRPD_du_pauvre tourne deja — sa fenetre se rouvre.\n");
+      console.log(!linux.ACTIF ? "\n  SRPD_du_pauvre tourne deja — sa fenetre se rouvre.\n"
+        : SANS_FENETRE ? "\n  Already running. Use --gui to open its window.\n" : "\n  Already running, opening its window.\n");
       /* 🙅 CETTE INSTANCE-LA NE FAIT PAS LE MENAGE EN PARTANT. Elle n'est pas le pont : elle vient
          d'ouvrir une vue sur celui qui tourne, et le menage de sortie fermerait la fenetre qu'elle
          vient d'ouvrir — en laissant l'utilisateur devant rien. Ni l'adresse, qui est celle d'un autre. */
@@ -979,8 +1033,11 @@ serveur.listen(PORT_GUI, "127.0.0.1", () => {
   try { fs.writeFileSync(FIL_URL, adresse()); } catch (e) {}   // pour qu'un second lancement rouvre la fenetre
   console.log("\n  SRPD_du_pauvre");
   console.log("  Interface : " + adresse());
-  console.log("  Le pont tourne TANT QUE CETTE CONSOLE EST OUVERTE.");
-  console.log("  Fermer sa fenetre ne l'arrete pas — relance le raccourci pour la rouvrir.\n");
+  if (linux.ACTIF) console.log("  Ctrl+C stops it." + (SANS_FENETRE ? " Run it again with --gui to open the window." : "") + "\n");
+  else {
+    console.log("  Le pont tourne TANT QUE CETTE CONSOLE EST OUVERTE.");
+    console.log("  Fermer sa fenetre ne l'arrete pas — relance le raccourci pour la rouvrir.\n");
+  }
   ouvrirFenetre(adresse());
   /* 🔌 ON NE TOUCHE A DISCORD QU'UNE FOIS LE PORT A NOUS. Cet appel etait en bas du fichier, donc
      execute au chargement : un SECOND lancement se connectait a Discord avant de decouvrir qu'un
@@ -992,7 +1049,8 @@ serveur.listen(PORT_GUI, "127.0.0.1", () => {
      defaut faute de savoir a quoi joue l'utilisateur, puis se rebrancher sur celle du jeu huit
      secondes plus tard — deux connexions, et un battement sur la carte. La lecture de Steam est
      locale, elle coute une fraction de seconde ; `unTour` se branche lui-meme en finissant. */
-  unTour(false).catch(() => brancherDiscord());
+  if (SANS_FENETRE) demarrer();
+  else unTour(false).catch(() => brancherDiscord());
 });
 // l'adresse ne doit pas survivre au pont : sinon un lancement suivant ouvrirait une vue sur du vide
 // ⚠️ ON N'EFFACE QUE SA PROPRE ADRESSE. En s'arretant, une instance supprimait le fichier sans le

@@ -486,15 +486,14 @@ const metaComplet = m => !!(m && m.flag && m.flag.fond && m.flag.fond.fichier);
 let _memoDrapeau = { cle: null, png: null, teintes: null, erreur: null };
 let _memoPlein = { chemin: null, quand: 0, meta: null };
 let _cache = { chemin: null, quand: 0, info: null, png: null };
-function lireStellaris(racineJeu, docs, indice) {
+function lireStellaris(racineJeu, docs, indice, dossiers) {
   // 📂 plusieurs Documents possibles (profil, OneDrive) : c'est celui qui CONTIENT le jeu qui gagne
-  const dossier = docs.map(d => path.join(d, "Paradox Interactive", "Stellaris", "save games"))
-    .find(d => fs.existsSync(d));
-  if (!dossier) return null;
-  const dir = dossierPartie(dossier, indice);
-  if (!dir) return null;
-  const liste = sauvegardes(dir);
-  if (!liste.length) return null;
+  // 🐧 sous Linux ils sont fournis par linux.js (natif, Proton, cloud) : le plus recent l'emporte
+  if (!dossiers) dossiers = docs.map(d => path.join(d, "Paradox Interactive", "Stellaris", "save games"))
+    .filter(d => fs.existsSync(d)).slice(0, 1);
+  const liste = dossiers.map(d => dossierPartie(d, indice)).filter(Boolean).map(sauvegardes)
+    .filter(l => l.length).sort((a, b) => b[0].quand - a[0].quand)[0];
+  if (!liste) return null;
   const s = liste[0];
   // 🗄️ une sauvegarde ne change qu'a l'autosave : inutile de deplier un zip toutes les dix secondes
   if (_cache.chemin === s.chemin && _cache.quand === s.quand) return _cache;
@@ -555,10 +554,10 @@ const PORTRAITS = { "281990": fichierPortrait };
 module.exports = {
   connait: appid => !!LECTEURS[appid],
   // `indice` : ce que Steam annonce, qui nomme l'empire — sert a choisir la bonne partie
-  lire: (appid, racineJeu, docs, indice) => {
+  lire: (appid, racineJeu, docs, indice, dossiers) => {
     const f = LECTEURS[appid];
     if (!f) return null;
-    try { return f(racineJeu, docs, indice); } catch (e) { return { info: { erreur: e.message }, png: null }; }
+    try { return f(racineJeu, docs, indice, dossiers); } catch (e) { return { info: { erreur: e.message }, png: null }; }
   },
   /* le chemin de l'image du portrait, ou null. `dossier` est fourni par le pont : c'est lui qui
      sait ou l'utilisateur a depose son lot d'images, ce module ne connait que le jeu. */
